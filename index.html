@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MaisonConnectée</title>
+<script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+<style>
+body{margin:0;background:#101827;color:#edf2f7;font-family:Arial,sans-serif;padding:18px}
+h1{color:#55d6a0}h2{font-size:19px}
+.card{background:#1d293b;padding:16px;border-radius:14px;margin:12px 0}
+input{padding:12px;width:90%;margin:6px 0;border-radius:8px;border:0}
+button{padding:11px 16px;border:0;border-radius:8px;margin:5px;cursor:pointer;font-weight:bold}
+.on{background:#22c55e}.off{background:#ef4444;color:white}
+.connect{background:#3b82f6;color:white}
+.value{font-size:25px;font-weight:bold;color:#55d6a0}
+.small{color:#aab7c8;font-size:13px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px}
+</style>
+</head>
+<body>
+<h1>🏠 MaisonConnectée</h1>
+<p class="small">Supervision et optimisation énergétique</p>
+
+<div class="card">
+<h2>Connexion MQTT</h2>
+<label>Adresse du broker WSS</label><br>
+<input id="broker" value="wss://broker.emqx.io:8084/mqtt"><br>
+<label>MQTT BASE (identique à celui de l'ESP32)</label><br>
+<input id="base" placeholder="enspy/gele4/g3/votre_identifiant"><br>
+<button class="connect" onclick="connectMQTT()">Connecter</button>
+<p id="connection">Déconnecté</p>
+</div>
+
+<div class="grid">
+<div class="card">Puissance active<div class="value" id="power">-- W</div></div>
+<div class="card">Tension<div class="value" id="voltage">-- V</div></div>
+<div class="card">Courant<div class="value" id="current">-- A</div></div>
+<div class="card">Limite de puissance<div class="value" id="pmax">25 W</div></div>
+</div>
+
+<div class="card">
+<h2>Consommation</h2>
+<div style="background:#344258;height:15px;border-radius:10px;overflow:hidden">
+<div id="bar" style="height:15px;width:0%;background:#22c55e"></div>
+</div>
+<p id="pzem" class="small">État PZEM : en attente</p>
+</div>
+
+<div class="card">
+<h2>Commande des éclairages</h2>
+<div class="grid" id="rooms"></div>
+<button class="on" onclick="command('tous','ON')">Tout allumer</button>
+<button class="off" onclick="command('tous','OFF')">Tout éteindre</button>
+</div>
+
+<div class="card">
+<h2>Journal</h2>
+<div id="log" class="small">En attente des données...</div>
+</div>
+
+<script>
+let client=null,BASE='';
+const rooms=[
+ {id:'chambre1',name:'Chambre 1',state:'ETEINTE'},
+ {id:'chambre2',name:'Chambre 2',state:'ETEINTE'},
+ {id:'salon',name:'Salon',state:'ETEINTE'},
+ {id:'cuisine',name:'Cuisine',state:'ETEINTE'}
+];
+
+const container=document.getElementById('rooms');
+rooms.forEach(r=>{
+ container.innerHTML+=`<div class="card">
+ <h3>${r.name}</h3>
+ <p id="${r.id}state">État inconnu</p>
+ <button class="on" onclick="command('${r.id}','ON')">ON</button>
+ <button class="off" onclick="command('${r.id}','OFF')">OFF</button>
+ </div>`;
+});
+
+function log(msg){
+ document.getElementById('log').innerText=
+ new Date().toLocaleTimeString()+' — '+msg;
+}
+function connectMQTT(){
+ BASE=document.getElementById('base').value.trim().replace(/\/+$/,'');
+ if(!BASE){alert('Entre ton MQTT BASE');return}
+ if(client)client.end();
+ document.getElementById('connection').innerText='Connexion...';
+ client=mqtt.connect(document.getElementById('broker').value.trim());
+ client.on('connect',()=>{
+  document.getElementById('connection').innerText='Broker connecté';
+  client.subscribe([
+   BASE+'/mesures/json',
+   BASE+'/mesures/statut',
+   BASE+'/availability',
+   ...rooms.map(r=>BASE+'/eclairage/'+r.id+'/state')
+  ]);
+  log('Connexion MQTT établie');
+ });
+ client.on('message',(topic,message)=>{
+  let value=message.toString();
+  if(topic===BASE+'/mesures/json'){
+   try{
+    let d=JSON.parse(value);
+    if(d.puissance_W!==undefined){
+     document.getElementById('power').innerText=Number(d.puissance_W).toFixed(1)+' W';
+     let limit=Number(d.pmax_W||25);
+     document.getElementById('pmax').innerText=limit+' W';
+     document.getElementById('bar').style.width=Math.min(100,Math.max(0,Number(d.puissance_W)/limit*100))+'%';
+    }
+    if(d.tension_V!==undefined)document.getElementById('voltage').innerText=Number(d.tension_V).toFixed(1)+' V';
+    if(d.courant_A!==undefined)document.getElementById('current').innerText=Number(d.courant_A).toFixed(2)+' A';
+    if(d.pzem_ok!==undefined)document.getElementById('pzem').innerText='PZEM : '+(d.pzem_ok?'Disponible':'Indisponible');
+   }catch(e){log('Erreur de lecture JSON')}
+  }
+  if(topic===BASE+'/mesures/statut')document.getElementById('pzem').innerText='PZEM : '+value;
+  if(topic===BASE+'/availability')document.getElementById('connection').innerText='Broker connecté · ESP32 '+value;
+  rooms.forEach(r=>{
+   if(topic===BASE+'/eclairage/'+r.id+'/state'){
+    r.state=value;
+    document.getElementById(r.id+'state').innerText='État : '+value;
+   }
+  });
+ });
+ client.on('error',e=>{document.getElementById('connection').innerText='Erreur MQTT';log(e.message)});
+ client.on('offline',()=>document.getElementById('connection').innerText='Broker hors ligne');
+}
+function command(room,state){
+ if(!client||!client.connected){alert('Connecte le dashboard au broker');return}
+ client.publish(BASE+'/eclairage/'+room+'/set',state,{qos:0,retain:false});
+ log(room+' : commande '+state+' envoyée');
+}
+</script>
+</body>
+</html>
